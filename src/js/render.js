@@ -5,11 +5,13 @@ function threatPill(threat) {
   const cls =
     threat === 'high' ? 'high' :
     threat === 'warning' ? 'warning' :
+    threat === 'unknown' ? 'unknown' :
     'low';
 
   const label =
     threat === 'high' ? 'HIGH' :
     threat === 'warning' ? 'WARNING' :
+    threat === 'unknown' ? 'NO DATA' :
     'LOW';
 
   return `<span class="threat-pill ${cls}">${label}</span>`;
@@ -136,10 +138,10 @@ function renderResults(rows) {
         ? `${row.corpGroupCount}x Corp: ${row.corpName}`
         : `Corp: ${row.corpName}`;
       const corpActivity = row.corpActivity
-        ? ` (${Number(row.corpActivity.kills || 0)}K/${Number(row.corpActivity.ganks || 0)}G)`
+        ? ` (${formatEntityKillCount(row.corpActivity)}K/${Number(row.corpActivity.ganks || 0)}G)`
         : '';
       const corpTitle = row.corpActivity
-        ? `${row.corpName}: ${Number(row.corpActivity.kills || 0)} kills and ${Number(row.corpActivity.ganks || 0)} ganks in the selected scan window.`
+        ? `${row.corpName}: ${formatEntityKillCount(row.corpActivity)} kills and ${Number(row.corpActivity.ganks || 0)} ganks in the ${ENTITY_WINDOW_LABEL}.`
         : `${row.corpName} zKillboard page`;
       intelBits.push(`<a class="mini-pill-link" href="${escapeHtml(row.corpZkillUrl || '#')}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(corpTitle)}" aria-label="${escapeHtml(corpTitle)}"><span class="mini-pill profile" style="${corpStyle}">${escapeHtml(corpLabel + corpActivity)}</span></a>`);
     }
@@ -150,10 +152,10 @@ function renderResults(rows) {
         ? `${row.allianceGroupCount}x Alliance: ${row.allianceName}`
         : `Alliance: ${row.allianceName}`;
       const allianceActivity = row.allianceActivity
-        ? ` (${Number(row.allianceActivity.kills || 0)}K/${Number(row.allianceActivity.ganks || 0)}G)`
+        ? ` (${formatEntityKillCount(row.allianceActivity)}K/${Number(row.allianceActivity.ganks || 0)}G)`
         : '';
       const allianceTitle = row.allianceActivity
-        ? `${row.allianceName}: ${Number(row.allianceActivity.kills || 0)} kills and ${Number(row.allianceActivity.ganks || 0)} ganks in the selected scan window.`
+        ? `${row.allianceName}: ${formatEntityKillCount(row.allianceActivity)} kills and ${Number(row.allianceActivity.ganks || 0)} ganks in the ${ENTITY_WINDOW_LABEL}.`
         : `${row.allianceName} zKillboard page`;
       intelBits.push(`<a class="mini-pill-link" href="${escapeHtml(row.allianceZkillUrl || '#')}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(allianceTitle)}" aria-label="${escapeHtml(allianceTitle)}"><span class="mini-pill alliance" style="${allianceStyle}">${escapeHtml(allianceLabel + allianceActivity)}</span></a>`);
     }
@@ -203,7 +205,7 @@ function renderResults(rows) {
 
   const finishedRows = sorted.filter(row => !row.isLoading);
   sumPilots.textContent = String(sorted.length);
-  sumThreats.textContent = String(finishedRows.filter(r => r.threat !== 'low').length);
+  sumThreats.textContent = String(finishedRows.filter(r => r.threat === 'high' || r.threat === 'warning').length);
   sumKills.textContent = String(finishedRows.reduce((acc, row) => acc + Number(row.kills || 0), 0));
   sumGanks.textContent = String(finishedRows.reduce((acc, row) => acc + Number(row.gankCount || 0), 0));
   renderIntelSummary(finishedRows);
@@ -304,7 +306,8 @@ window.addEventListener('resize', () => {
 });
 
 function calculateSystemThreat(rows) {
-  const finishedRows = rows.filter(row => !row.isLoading);
+  // Pilots with no data (unresolved name or zKill unavailable) can't be scored.
+  const finishedRows = rows.filter(row => !row.isLoading && row.threat !== 'unknown');
   if (!finishedRows.length) {
     return {
       percent: 0,

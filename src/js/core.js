@@ -28,6 +28,13 @@ var REQUEST_INTERVALS_MS = {
   esi: Math.ceil(60000 / ESI_REQUESTS_PER_MINUTE)
 };
 var CACHE_TTL_MS = 60 * 60 * 1000;
+// Corp/alliance intel is one zKill request covering this window.
+var ENTITY_WINDOW_SECONDS = 7 * 24 * 60 * 60;
+var ENTITY_WINDOW_LABEL = 'last 7 days';
+var ZKILL_PAGE_SIZE = 200;
+var ZKILL_UNAVAILABLE_RETRIES = 3;
+// After a failed corp/alliance lookup, wait this long before trying it again.
+var ENTITY_RETRY_COOLDOWN_MS = 60 * 1000;
 var CACHE_MAX_ENTRIES = 50;
 var LOCAL_STORAGE_CACHE_KEY = 'eveThreatCache';
 var LOCAL_STORAGE_UI_KEY = 'eveThreatUiState';
@@ -192,7 +199,8 @@ function saveCacheToLocalStorage() {
           entityType: entry.entityType,
           entityId: entry.entityId,
           zkillUrl: entry.zkillUrl,
-          months: entry.months || {}
+          recent: entry.recent || null,
+          recentCapped: Boolean(entry.recentCapped)
         }
       ])
     );
@@ -234,7 +242,8 @@ function loadCacheFromLocalStorage() {
         entityType: entry.entityType,
         entityId: entry.entityId,
         zkillUrl: entry.zkillUrl,
-        months: entry.months || {},
+        recent: entry.recent || null,
+        recentCapped: Boolean(entry.recentCapped),
         pendingPromise: null
       });
     }
@@ -469,6 +478,15 @@ async function fetchJson(url, options = {}, attempt = 0) {
   await waitForRequestSlot(serviceKey);
 
   const response = await fetch(url, options);
+  // zKillboard answers 503 "API result unavailable, please try again later"
+  // while it builds a result. Retry that request on its own short backoff
+  // without pausing the rest of the queue.
+  if (response.status === 503 && serviceKey === 'zkill' && attempt < ZKILL_UNAVAILABLE_RETRIES) {
+    const delayMs = 3000 * Math.pow(2, attempt) + Math.floor(Math.random() * 500);
+    setStatus(`zKillboard result not ready. Retrying in ${Math.ceil(delayMs / 1000)}s...`);
+    await sleep(delayMs);
+    return fetchJson(url, options, attempt + 1);
+  }
   if (response.status === 429 && attempt < 5) {
     const delayMs = getRetryDelayMs(response, attempt);
     const queue = requestQueueState[serviceKey] || requestQueueState.esi;
@@ -758,31 +776,16 @@ async function fetchCharacterKillsForMonth(characterId, year, month, maxPages = 
 }
 
 
-async function fetchEntityKillsForMonth(entityType, entityId, year, month, maxPages = 1) {
+// One request per corp/alliance: their kills over ENTITY_WINDOW_SECONDS.
+// zKill returns at most one page (200), so a full page means "200+".
+async function fetchEntityRecentKills(entityType, entityId) {
   const config = getEntityTypeConfig(entityType);
   const safeId = Number(entityId) || 0;
   if (!config || !safeId) return [];
 
-  const allKills = [];
-
-  for (let page = 1; page <= maxPages; page++) {
-    const url = `${ZKILL_API_BASE}/kills/${config.apiModifier}/${safeId}/year/${year}/month/${month}/page/${page}/`;
-    const pageData = await fetchJson(url, {
-      headers: ZKILL_REQUEST_HEADERS
-    });
-
-    if (!Array.isArray(pageData) || pageData.length === 0) break;
-    allKills.push(...pageData);
-    if (pageData.length < 200) break;
-  }
-
-  const seen = new Set();
-  return allKills.filter(kill => {
-    const key = String(kill.killmail_id || '') + ':' + String(kill.zkb && kill.zkb.hash ? kill.zkb.hash : '');
-    if (!key || seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  const url = `${ZKILL_API_BASE}/kills/${config.apiModifier}/${safeId}/pastSeconds/${ENTITY_WINDOW_SECONDS}/`;
+  const data = await fetchJson(url, { headers: ZKILL_REQUEST_HEADERS });
+  return Array.isArray(data) ? data : [];
 }
 
 // Reduce raw zKill killmail data into counts for each supported space bucket.
@@ -868,7 +871,9 @@ function ensureEntityCacheEntry(entityType, entityId) {
       entityType: String(entityType || '').toLowerCase(),
       entityId: Number(entityId) || null,
       zkillUrl: getEntityZkillUrl(entityType, entityId),
-      months: {},
+      recent: null,
+      recentCapped: false,
+      failedAt: null,
       pendingPromise: null
     };
     entitySummaryCache.set(cacheKey, entry);
@@ -953,7 +958,17 @@ function isEntitySummaryPending(entityType, entityId) {
 }
 
 
-async function ensureEntityMonthsCached(entityType, entityId, monthsBack, entityLabel = '') {
+function entityNeedsFetch(entityType, entityId) {
+  if (!entityType || !entityId) return false;
+  const entry = getEntitySummaryEntry(entityType, entityId);
+  if (!entry) return true;
+  if (entry.pendingPromise) return true;
+  if (entry.recent) return false;
+  return !entry.failedAt || (Date.now() - entry.failedAt) > ENTITY_RETRY_COOLDOWN_MS;
+}
+
+
+async function ensureEntityRecentCached(entityType, entityId, entityLabel = '') {
   const cacheKey = buildEntityCacheKey(entityType, entityId);
   const existing = entitySummaryCache.get(cacheKey);
   const cacheExpired = !existing || !existing.cachedAt || (Date.now() - existing.cachedAt) > CACHE_TTL_MS;
@@ -967,20 +982,23 @@ async function ensureEntityMonthsCached(entityType, entityId, monthsBack, entity
     return entry;
   }
 
-  const neededMonths = getNeededMonths(monthsBack);
-  const missingMonths = neededMonths.filter(m => !entry.months[m.monthKey]);
-  if (missingMonths.length === 0) return entry;
+  if (entry.recent) return entry;
 
   const queuedPromise = entityScanQueue.then(async () => {
-    for (let i = 0; i < missingMonths.length; i++) {
-      const monthInfo = missingMonths[i];
-      const label = entityLabel || `${entry.entityType} ${entry.entityId}`;
-      setStatus(`Scanning ${label} on zKill (${i + 1}/${missingMonths.length} month(s) needed)...`);
-      const kills = await fetchEntityKillsForMonth(entry.entityType, entry.entityId, monthInfo.year, monthInfo.month, 1);
-      const counts = await summarizeKillsForMonth(kills);
-      entry.months[monthInfo.monthKey] = counts;
+    const label = entityLabel || `${entry.entityType} ${entry.entityId}`;
+    setStatus(`Scanning ${label} on zKill (${ENTITY_WINDOW_LABEL})...`);
+    try {
+      const kills = await fetchEntityRecentKills(entry.entityType, entry.entityId);
+      entry.recent = await summarizeKillsForMonth(kills);
+      // zKill sometimes returns a few under 200 on a full page (recent kills
+      // are withheld), so treat a nearly full page as capped too.
+      entry.recentCapped = kills.length >= ZKILL_PAGE_SIZE - 10;
+      entry.failedAt = null;
       entry.cachedAt = Date.now();
       saveCacheToLocalStorage();
+    } catch (error) {
+      entry.failedAt = Date.now();
+      console.warn(`zKill lookup failed for ${label}.`, error);
     }
   });
 
@@ -1014,14 +1032,21 @@ async function ensurePilotMonthsCached(pilot, monthsBack, pilotCounts) {
 
   if (missingMonths.length === 0) return entry;
 
+  // A failed month is left uncached so the next scan retries it, and the
+  // pilot is flagged so the row says the data is missing, not "no kills".
+  entry.zkillUnavailable = false;
   for (let i = 0; i < missingMonths.length; i++) {
     const monthInfo = missingMonths[i];
     setStatus(`Pilot ${pilotCounts} • Pulling zKill for ${pilot.name} (${i + 1}/${missingMonths.length} month(s) needed)... pacing requests to about ${ZKILL_REQUESTS_PER_MINUTE} per minute.`);
-    const kills = await fetchCharacterKillsForMonth(pilot.characterId, monthInfo.year, monthInfo.month, 1);
-    const counts = await summarizeKillsForMonth(kills);
-    entry.months[monthInfo.monthKey] = counts;
-    entry.cachedAt = Date.now();
-    saveCacheToLocalStorage();
+    try {
+      const kills = await fetchCharacterKillsForMonth(pilot.characterId, monthInfo.year, monthInfo.month, 1);
+      entry.months[monthInfo.monthKey] = await summarizeKillsForMonth(kills);
+      entry.cachedAt = Date.now();
+      saveCacheToLocalStorage();
+    } catch (error) {
+      entry.zkillUnavailable = true;
+      console.warn(`zKill lookup failed for ${pilot.name} (${monthInfo.monthKey}).`, error);
+    }
   }
 
   touchPilotCacheEntry(cacheKey);
@@ -1031,14 +1056,32 @@ async function ensurePilotMonthsCached(pilot, monthsBack, pilotCounts) {
 
 
 function getCountsForMonths(entry, monthsBack, spaceFilter, options = {}) {
+  const buckets = getNeededMonths(monthsBack).map(monthInfo => entry.months?.[monthInfo.monthKey]);
+  return sumSpaceBuckets(buckets, spaceFilter, options);
+}
+
+
+function getEntityRecentCounts(entry, spaceFilter, options = {}) {
+  if (!entry || !entry.recent) return null;
+  const totals = sumSpaceBuckets([entry.recent], spaceFilter, options);
+  totals.capped = Boolean(entry.recentCapped);
+  return totals;
+}
+
+
+// zKill returns at most one 200-kill page per request, so a full page is "N+".
+function formatEntityKillCount(counts) {
+  return `${Number(counts?.kills || 0)}${counts?.capped ? '+' : ''}`;
+}
+
+
+function sumSpaceBuckets(monthCountsList, spaceFilter, options = {}) {
   const totals = { kills: 0, ganks: 0, structures: 0, deployables: 0, padding: 0, paddingGanks: 0, excludedKills: 0, lastKillAt: null };
-  const neededMonths = getNeededMonths(monthsBack);
   const includeStructures = options.includeStructures !== false;
   const includeDeployables = options.includeDeployables !== false;
   const includePadding = options.includePadding !== false;
 
-  for (const monthInfo of neededMonths) {
-    const monthCounts = entry.months[monthInfo.monthKey];
+  for (const monthCounts of monthCountsList) {
     if (!monthCounts) continue;
     const bucket = monthCounts[spaceFilter] || { kills: 0, ganks: 0, structures: 0, deployables: 0, padding: 0, paddingGanks: 0 };
     const structures = Number(bucket.structures || 0);
@@ -1073,11 +1116,11 @@ function summarizePilotFromCache(entry, monthsBack, thresholds, spaceFilter, opt
   const counts = getCountsForMonths(entry, monthsBack, spaceFilter, options);
   const corpEntityEntry = entry.corpId ? getEntitySummaryEntry('corporation', entry.corpId) : null;
   const allianceEntityEntry = entry.allianceId ? getEntitySummaryEntry('alliance', entry.allianceId) : null;
-  const corpEntityCounts = (corpEntityEntry && !corpEntityEntry.pendingPromise && Object.keys(corpEntityEntry.months || {}).length > 0)
-    ? getCountsForMonths(corpEntityEntry, monthsBack, spaceFilter, options)
+  const corpEntityCounts = (corpEntityEntry && !corpEntityEntry.pendingPromise)
+    ? getEntityRecentCounts(corpEntityEntry, spaceFilter, options)
     : null;
-  const allianceEntityCounts = (allianceEntityEntry && !allianceEntityEntry.pendingPromise && Object.keys(allianceEntityEntry.months || {}).length > 0)
-    ? getCountsForMonths(allianceEntityEntry, monthsBack, spaceFilter, options)
+  const allianceEntityCounts = (allianceEntityEntry && !allianceEntityEntry.pendingPromise)
+    ? getEntityRecentCounts(allianceEntityEntry, spaceFilter, options)
     : null;
   const includeStructures = options.includeStructures !== false;
   const includeDeployables = options.includeDeployables !== false;
@@ -1130,10 +1173,10 @@ function summarizePilotFromCache(entry, monthsBack, thresholds, spaceFilter, opt
     groupSignals.push(fleetSignal.label);
   }
   if (corpEntityCounts && entry.corpName) {
-    groupSignals.push(`Corporation zKill activity: ${corpEntityCounts.kills} filtered kill${corpEntityCounts.kills === 1 ? '' : 's'} and ${corpEntityCounts.ganks} gank${corpEntityCounts.ganks === 1 ? '' : 's'} in ${spaceFilter}.`);
+    groupSignals.push(`Corporation zKill activity (${ENTITY_WINDOW_LABEL}): ${formatEntityKillCount(corpEntityCounts)} filtered kill${corpEntityCounts.kills === 1 ? '' : 's'} and ${corpEntityCounts.ganks} gank${corpEntityCounts.ganks === 1 ? '' : 's'} in ${spaceFilter}.`);
   }
   if (allianceEntityCounts && entry.allianceName) {
-    groupSignals.push(`Alliance zKill activity: ${allianceEntityCounts.kills} filtered kill${allianceEntityCounts.kills === 1 ? '' : 's'} and ${allianceEntityCounts.ganks} gank${allianceEntityCounts.ganks === 1 ? '' : 's'} in ${spaceFilter}.`);
+    groupSignals.push(`Alliance zKill activity (${ENTITY_WINDOW_LABEL}): ${formatEntityKillCount(allianceEntityCounts)} filtered kill${allianceEntityCounts.kills === 1 ? '' : 's'} and ${allianceEntityCounts.ganks} gank${allianceEntityCounts.ganks === 1 ? '' : 's'} in ${spaceFilter}.`);
   }
 
   // Convert existing threshold-based threat logic into a 0-100 score.
@@ -1166,10 +1209,10 @@ function summarizePilotFromCache(entry, monthsBack, thresholds, spaceFilter, opt
 
   const externalIntelBits = [];
   if (corpEntityCounts && entry.corpName) {
-    externalIntelBits.push(`Corp activity ${corpEntityCounts.kills}/${corpEntityCounts.ganks}`);
+    externalIntelBits.push(`Corp activity (${ENTITY_WINDOW_LABEL}) ${formatEntityKillCount(corpEntityCounts)}/${corpEntityCounts.ganks}`);
   }
   if (allianceEntityCounts && entry.allianceName) {
-    externalIntelBits.push(`Alliance activity ${allianceEntityCounts.kills}/${allianceEntityCounts.ganks}`);
+    externalIntelBits.push(`Alliance activity (${ENTITY_WINDOW_LABEL}) ${formatEntityKillCount(allianceEntityCounts)}/${allianceEntityCounts.ganks}`);
   }
 
   const entityIntelPending = (
@@ -1183,15 +1226,21 @@ function summarizePilotFromCache(entry, monthsBack, thresholds, spaceFilter, opt
     notes += ` ${externalIntelBits.join('. ')}.`;
   }
 
+  const zkillUnavailable = Boolean(entry.characterId && entry.zkillUnavailable);
+  if (zkillUnavailable) {
+    notes = 'zKillboard data was unavailable for this pilot. Scan again to retry.';
+  }
+
   return {
     name: entry.name,
     found: Boolean(entry.characterId),
+    zkillUnavailable,
     characterId: entry.characterId,
     kills: counts.kills,
     gankCount: counts.ganks,
     zkillUrl: entry.zkillUrl || '#',
-    threat,
-    threatPercent,
+    threat: (zkillUnavailable || !entry.characterId) ? 'unknown' : threat,
+    threatPercent: (zkillUnavailable || !entry.characterId) ? 0 : threatPercent,
     notes: entry.characterId ? notes : 'Character name could not be resolved in ESI.',
     activityLabel: activity.label,
     activityTone: activity.tone,
@@ -1201,14 +1250,16 @@ function summarizePilotFromCache(entry, monthsBack, thresholds, spaceFilter, opt
     corpZkillUrl: entry.corpId ? getEntityZkillUrl('corporation', entry.corpId) : '#',
     corpActivity: corpEntityCounts ? {
       kills: corpEntityCounts.kills,
-      ganks: corpEntityCounts.ganks
+      ganks: corpEntityCounts.ganks,
+      capped: corpEntityCounts.capped
     } : null,
     allianceName: entry.allianceName || '',
     allianceId: entry.allianceId || null,
     allianceZkillUrl: entry.allianceId ? getEntityZkillUrl('alliance', entry.allianceId) : '#',
     allianceActivity: allianceEntityCounts ? {
       kills: allianceEntityCounts.kills,
-      ganks: allianceEntityCounts.ganks
+      ganks: allianceEntityCounts.ganks,
+      capped: allianceEntityCounts.capped
     } : null,
     corpGroupCount,
     allianceGroupCount,

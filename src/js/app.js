@@ -57,7 +57,7 @@ async function collectResultsFromCurrentInputs(showProgress = true) {
     name: pilot.name,
     characterId: pilot.characterId || null,
     zkillUrl: pilot.characterId ? `https://zkillboard.com/character/${pilot.characterId}/` : '#',
-    threat: 'warning',
+    threat: pilot.characterId ? 'warning' : 'unknown',
     kills: 0,
     gankCount: 0,
     notes: pilot.characterId ? 'Waiting for zKill data...' : 'Character name could not be resolved in ESI.',
@@ -243,11 +243,11 @@ function replaceNamesFromBulkPaste(rawText) {
 
 function hydrateEntityIntelForEntry(entry, monthsBack, rerender) {
   const tasks = [];
-  if (entry?.corpId && (!getEntitySummaryEntry('corporation', entry.corpId) || isEntitySummaryPending('corporation', entry.corpId))) {
-    tasks.push(ensureEntityMonthsCached('corporation', entry.corpId, monthsBack, entry.corpName || `corporation ${entry.corpId}`));
+  if (entry?.corpId && entityNeedsFetch('corporation', entry.corpId)) {
+    tasks.push(ensureEntityRecentCached('corporation', entry.corpId, entry.corpName || `corporation ${entry.corpId}`));
   }
-  if (entry?.allianceId && (!getEntitySummaryEntry('alliance', entry.allianceId) || isEntitySummaryPending('alliance', entry.allianceId))) {
-    tasks.push(ensureEntityMonthsCached('alliance', entry.allianceId, monthsBack, entry.allianceName || `alliance ${entry.allianceId}`));
+  if (entry?.allianceId && entityNeedsFetch('alliance', entry.allianceId)) {
+    tasks.push(ensureEntityRecentCached('alliance', entry.allianceId, entry.allianceName || `alliance ${entry.allianceId}`));
   }
   if (!tasks.length) return null;
 

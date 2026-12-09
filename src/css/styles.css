@@ -1257,6 +1257,14 @@ button {
   text-shadow: 0 0 10px rgba(216, 169, 88, .22);
 }
 
+.threat-pill.unknown,
+.threat-badge.unknown,
+.threat-chip.unknown {
+  color: #b9c0c8;
+  border-color: rgba(150, 160, 172, .34);
+  background: linear-gradient(180deg, rgba(44, 49, 56, .94), rgba(22, 25, 30, .97));
+}
+
 .threat-pill.high,
 .threat-badge.high,
 .threat-chip.high,
