@@ -8,6 +8,10 @@ var ESI_IDS_URL = 'https://esi.evetech.net/latest/universe/ids/';
 var ESI_NAMES_URL = 'https://esi.evetech.net/latest/universe/names/';
 var ESI_CHARACTER_URL = 'https://esi.evetech.net/latest/characters/';
 var ZKILL_API_BASE = 'https://zkillboard.com/api';
+// zKillboard only allows GET (OPTIONS returns 405), so requests must not trigger a
+// CORS preflight. Only send CORS-safelisted headers: browsers set User-Agent and
+// handle gzip themselves, and a custom User-Agent forces a preflight.
+var ZKILL_REQUEST_HEADERS = { 'Accept': 'application/json' };
 var ENTITY_TYPE_CONFIG = {
   corporation: { apiModifier: 'corporationID', zkillPath: 'corporation' },
   alliance: { apiModifier: 'allianceID', zkillPath: 'alliance' }
@@ -475,7 +479,12 @@ async function fetchJson(url, options = {}, attempt = 0) {
     const text = await response.text().catch(() => '');
     throw new Error(`${response.status} ${response.statusText} - ${text.slice(0, 180)}`);
   }
-  return response.json();
+  const data = await response.json();
+  // zKillboard can report errors as a JSON `error` object with a 2xx status.
+  if (serviceKey === 'zkill' && data && !Array.isArray(data) && data.error) {
+    throw new Error(`zKillboard error - ${String(data.error).slice(0, 180)}`);
+  }
+  return data;
 }
 
 
@@ -701,11 +710,7 @@ async function fetchCharacterKillsForMonth(characterId, year, month, maxPages = 
   for (let page = 1; page <= maxPages; page++) {
     const url = `${ZKILL_API_BASE}/kills/characterID/${characterId}/year/${year}/month/${month}/page/${page}/`;
     const pageData = await fetchJson(url, {
-      headers: {
-        'Accept': 'application/json',
-        'Accept-Encoding': 'gzip',
-        'User-Agent': 'EVE Local Threat Report'
-      }
+      headers: ZKILL_REQUEST_HEADERS
     });
 
     if (!Array.isArray(pageData) || pageData.length === 0) break;
@@ -733,11 +738,7 @@ async function fetchEntityKillsForMonth(entityType, entityId, year, month, maxPa
   for (let page = 1; page <= maxPages; page++) {
     const url = `${ZKILL_API_BASE}/kills/${config.apiModifier}/${safeId}/year/${year}/month/${month}/page/${page}/`;
     const pageData = await fetchJson(url, {
-      headers: {
-        'Accept': 'application/json',
-        'Accept-Encoding': 'gzip',
-        'User-Agent': 'EVE Local Threat Report'
-      }
+      headers: ZKILL_REQUEST_HEADERS
     });
 
     if (!Array.isArray(pageData) || pageData.length === 0) break;
