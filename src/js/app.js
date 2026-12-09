@@ -1,5 +1,17 @@
 /* High-level scan orchestration, rerendering, and startup event wiring. */
 
+function getPlaceholderProfileFields(entry) {
+  if (!entry) return {};
+  return {
+    corpId: entry.corpId || null,
+    corpName: entry.corpName || '',
+    corpZkillUrl: entry.corpId ? getEntityZkillUrl('corporation', entry.corpId) : '#',
+    allianceId: entry.allianceId || null,
+    allianceName: entry.allianceName || '',
+    allianceZkillUrl: entry.allianceId ? getEntityZkillUrl('alliance', entry.allianceId) : '#'
+  };
+}
+
 // Resolve names, progressively load pilot summaries, and rerender as data arrives.
 async function collectResultsFromCurrentInputs(showProgress = true) {
   const analysisToken = ++currentAnalysisToken;
@@ -31,6 +43,16 @@ async function collectResultsFromCurrentInputs(showProgress = true) {
   const pilots = await resolveCharacterIds(names);
   if (analysisToken !== currentAnalysisToken) return;
 
+  // Bulk corp/alliance lookup before zKill so grouping shows immediately.
+  // If it fails, the per-pilot fallback in the loop below still fills them in.
+  if (showProgress) setStatus(`Resolving corp/alliance for ${pilots.length} pilot(s) through ESI...`);
+  const profileEntries = await ensurePilotProfilesCached(pilots).catch(error => {
+    console.error(error);
+    return [];
+  });
+  if (analysisToken !== currentAnalysisToken) return;
+  const profilesById = new Map(profileEntries.map(entry => [entry.characterId, entry]));
+
   const progressiveRows = pilots.map((pilot, index) => ({
     name: pilot.name,
     characterId: pilot.characterId || null,
@@ -42,7 +64,8 @@ async function collectResultsFromCurrentInputs(showProgress = true) {
     isLoading: Boolean(pilot.characterId),
     loadingStage: pilot.characterId ? 'queued' : 'done',
     profilePending: false,
-    inputOrder: index
+    inputOrder: index,
+    ...getPlaceholderProfileFields(profilesById.get(pilot.characterId))
   }));
   renderResults(progressiveRows);
 

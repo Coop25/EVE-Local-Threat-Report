@@ -7,6 +7,10 @@ var DEPLOYABLE_CATEGORY_ID = 22;
 var ESI_IDS_URL = 'https://esi.evetech.net/latest/universe/ids/';
 var ESI_NAMES_URL = 'https://esi.evetech.net/latest/universe/names/';
 var ESI_CHARACTER_URL = 'https://esi.evetech.net/latest/characters/';
+var ESI_AFFILIATION_URL = 'https://esi.evetech.net/latest/characters/affiliation/';
+// ESI per-request limits for the bulk POST endpoints.
+var ESI_IDS_CHUNK_SIZE = 500;
+var ESI_BULK_ID_CHUNK_SIZE = 1000;
 var ZKILL_API_BASE = 'https://zkillboard.com/api';
 // zKillboard only allows GET (OPTIONS returns 405), so requests must not trigger a
 // CORS preflight. Only send CORS-safelisted headers: browsers set User-Agent and
@@ -584,19 +588,32 @@ function getNeededMonths(monthsBack) {
 }
 
 
-async function resolveCharacterIds(names) {
-  const data = await fetchJson(ESI_IDS_URL, {
+function chunkArray(items, size) {
+  const chunks = [];
+  for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size));
+  return chunks;
+}
+
+
+async function postEsiJson(url, body) {
+  return fetchJson(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'Accept': 'application/json'
     },
-    body: JSON.stringify(names)
+    body: JSON.stringify(body)
   });
+}
 
+
+async function resolveCharacterIds(names) {
   const byName = new Map();
-  for (const entry of (data.characters || [])) {
-    byName.set(entry.name, entry.id);
+  for (const chunk of chunkArray(names, ESI_IDS_CHUNK_SIZE)) {
+    const data = await postEsiJson(ESI_IDS_URL, chunk);
+    for (const entry of (data.characters || [])) {
+      byName.set(entry.name, entry.id);
+    }
   }
 
   return names.map(name => ({
@@ -615,20 +632,14 @@ async function resolveCharacterNames(characterIds) {
 
   if (!uniqueIds.length) return new Map();
 
-  const data = await fetchJson(ESI_NAMES_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json'
-    },
-    body: JSON.stringify(uniqueIds)
-  });
-
   const byId = new Map();
-  for (const entry of (Array.isArray(data) ? data : [])) {
-    if (!entry || entry.category !== 'character') continue;
-    if (!Number.isFinite(Number(entry.id))) continue;
-    byId.set(Number(entry.id), String(entry.name || entry.id));
+  for (const chunk of chunkArray(uniqueIds, ESI_BULK_ID_CHUNK_SIZE)) {
+    const data = await postEsiJson(ESI_NAMES_URL, chunk);
+    for (const entry of (Array.isArray(data) ? data : [])) {
+      if (!entry || entry.category !== 'character') continue;
+      if (!Number.isFinite(Number(entry.id))) continue;
+      byId.set(Number(entry.id), String(entry.name || entry.id));
+    }
   }
 
   return byId;
@@ -655,19 +666,38 @@ async function resolveEntityNamesById(ids) {
 
   if (!uniqueIds.length) return new Map();
 
-  const data = await fetchJson(ESI_NAMES_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json'
-    },
-    body: JSON.stringify(uniqueIds)
-  });
+  const byId = new Map();
+  for (const chunk of chunkArray(uniqueIds, ESI_BULK_ID_CHUNK_SIZE)) {
+    const data = await postEsiJson(ESI_NAMES_URL, chunk);
+    for (const entry of (Array.isArray(data) ? data : [])) {
+      if (!entry || !Number.isFinite(Number(entry.id))) continue;
+      byId.set(Number(entry.id), String(entry.name || entry.id));
+    }
+  }
+
+  return byId;
+}
+
+
+// One bulk ESI call returns corp/alliance IDs for every character at once.
+async function resolveAffiliations(characterIds) {
+  const uniqueIds = [...new Set(
+    (characterIds || [])
+      .map(value => Number(value))
+      .filter(value => Number.isFinite(value) && value > 0)
+  )];
 
   const byId = new Map();
-  for (const entry of (Array.isArray(data) ? data : [])) {
-    if (!entry || !Number.isFinite(Number(entry.id))) continue;
-    byId.set(Number(entry.id), String(entry.name || entry.id));
+  for (const chunk of chunkArray(uniqueIds, ESI_BULK_ID_CHUNK_SIZE)) {
+    const data = await postEsiJson(ESI_AFFILIATION_URL, chunk);
+    for (const entry of (Array.isArray(data) ? data : [])) {
+      const characterId = Number(entry?.character_id);
+      if (!Number.isFinite(characterId)) continue;
+      byId.set(characterId, {
+        corpId: Number(entry.corporation_id) || null,
+        allianceId: Number(entry.alliance_id) || null
+      });
+    }
   }
 
   return byId;
@@ -869,6 +899,37 @@ async function ensurePilotProfileCached(entry) {
   }
 
   return entry;
+}
+
+
+// Fill corp/alliance for every pilot up front: one affiliation call plus one
+// names call, regardless of how many pilots are in local. Refreshed every scan
+// because pilots change corp more often than they change names.
+async function ensurePilotProfilesCached(pilots) {
+  const entries = (pilots || [])
+    .filter(pilot => pilot && pilot.characterId)
+    .map(pilot => ensurePilotCacheEntry(pilot));
+  if (!entries.length) return entries;
+
+  const affiliations = await resolveAffiliations(entries.map(entry => entry.characterId));
+  const entityIds = [];
+  for (const affiliation of affiliations.values()) {
+    entityIds.push(affiliation.corpId, affiliation.allianceId);
+  }
+  const entityNames = await resolveEntityNamesById(entityIds);
+
+  for (const entry of entries) {
+    const affiliation = affiliations.get(Number(entry.characterId));
+    if (!affiliation) continue;
+    entry.corpId = affiliation.corpId;
+    entry.allianceId = affiliation.allianceId;
+    entry.corpName = entityNames.get(affiliation.corpId) || '';
+    entry.allianceName = entityNames.get(affiliation.allianceId) || '';
+    entry.cachedAt = Date.now();
+  }
+
+  saveCacheToLocalStorage();
+  return entries;
 }
 
 
