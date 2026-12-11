@@ -36,6 +36,10 @@ var PAST_MONTH_TTL_MS = 24 * 60 * 60 * 1000;
 // How many pilots are scanned at once. The rate limiter still spaces out each
 // request, so this only overlaps slow responses with the wait between requests.
 var ZKILL_PARALLEL_PILOTS = 3;
+// zKill's stats counts can lag behind newly posted kills. A month that ended
+// less than this long ago is treated like the current month and always
+// downloaded, so the last kills of a month are never missed at a month change.
+var STATS_LAG_GUARD_MS = 48 * 60 * 60 * 1000;
 // Corp/alliance intel is one zKill request covering this window.
 var ENTITY_WINDOW_SECONDS = 7 * 24 * 60 * 60;
 var ENTITY_WINDOW_LABEL = 'last 7 days';
@@ -338,20 +342,26 @@ function getServiceKeyForUrl(url) {
 
 
 // Reserve the slot before sleeping so concurrent callers each get their own
-// slot instead of all waking up at the same time.
+// slot instead of all waking up at the same time. If a 429 starts a cooldown
+// while a caller is waiting, it takes a new slot after the cooldown instead.
 async function waitForRequestSlot(serviceKey = 'esi') {
   const queue = requestQueueState[serviceKey] || requestQueueState.esi;
   const intervalMs = REQUEST_INTERVALS_MS[serviceKey] || REQUEST_INTERVALS_MS.esi;
-  const now = Date.now();
-  const slotAt = Math.max(queue.nextAvailableAt, now);
-  queue.nextAvailableAt = slotAt + intervalMs;
-  if (slotAt > now) await sleep(slotAt - now);
+  for (;;) {
+    const now = Date.now();
+    const slotAt = Math.max(queue.nextAvailableAt, queue.cooldownUntil || 0, now);
+    queue.nextAvailableAt = slotAt + intervalMs;
+    if (slotAt > now) await sleep(slotAt - now);
+    if (Date.now() >= (queue.cooldownUntil || 0)) return;
+  }
 }
 
 
-// Run `worker` over `items` with at most `limit` calls in flight.
+// Run `worker` over `items` with at most `limit` calls in flight. A failing
+// item does not stop the others; the first error is rethrown once all finish.
 async function runWithConcurrency(items, limit, worker) {
   let nextIndex = 0;
+  let firstError = null;
   const runnerCount = Math.max(1, Math.min(limit, items.length));
   const runners = Array.from({ length: runnerCount }, async () => {
     while (nextIndex < items.length) {
@@ -360,10 +370,12 @@ async function runWithConcurrency(items, limit, worker) {
         await worker(items[index], index);
       } catch (error) {
         console.error(error);
+        if (!firstError) firstError = error;
       }
     }
   });
   await Promise.all(runners);
+  if (firstError) throw firstError;
 }
 
 
@@ -518,7 +530,8 @@ async function fetchJson(url, options = {}, attempt = 0) {
   if (response.status === 429 && attempt < 5) {
     const delayMs = getRetryDelayMs(response, attempt);
     const queue = requestQueueState[serviceKey] || requestQueueState.esi;
-    queue.nextAvailableAt = Math.max(queue.nextAvailableAt, Date.now() + delayMs);
+    queue.cooldownUntil = Math.max(queue.cooldownUntil || 0, Date.now() + delayMs);
+    queue.nextAvailableAt = Math.max(queue.nextAvailableAt, queue.cooldownUntil);
     const serviceLabel = serviceKey === 'zkill' ? 'zKillboard' : 'ESI';
     setStatus(`${serviceLabel} rate limited. Cooling down for ${Math.ceil(delayMs / 1000)}s...`);
     await sleep(delayMs);
@@ -1101,13 +1114,22 @@ function forgetPilotMonth(entry, monthKey) {
 }
 
 
-// True if the cache-only view may show this entry. Entries with a stale
-// current month are hidden until the next scan refreshes them.
+// True if the cache-only view and share links may use this entry. Entries
+// with a stale current month are hidden until the next scan refreshes them.
+// Entries without per-month times (shared links, older caches) fall back to
+// the entry's own cachedAt.
 function isPilotEntryCurrent(entry) {
+  if (!entry) return false;
   const currentKey = getNeededMonths(0)[0].monthKey;
-  const meta = entry?.monthMeta?.[currentKey];
-  if (!meta) return true;
-  return (Date.now() - meta.fetchedAt) <= CACHE_TTL_MS;
+  const meta = entry.monthMeta?.[currentKey];
+  const fetchedAt = meta ? meta.fetchedAt : entry.cachedAt;
+  return Boolean(fetchedAt) && (Date.now() - fetchedAt) <= CACHE_TTL_MS;
+}
+
+
+function monthEndedRecently(monthInfo, now) {
+  const monthEnd = Date.UTC(monthInfo.year, monthInfo.month, 1);
+  return (now - monthEnd) < STATS_LAG_GUARD_MS;
 }
 
 
@@ -1148,9 +1170,10 @@ async function ensurePilotCurrentMonthCached(pilot, pilotCounts) {
 // Phase 2 of a scan: past months. One stats request tells us which past months
 // have kills. Months with 0 kills are stored as empty without downloading
 // them, and a cached month is downloaded again only if its kill count changed
-// or it is older than PAST_MONTH_TTL_MS. If stats fails, every month that
-// needed checking is downloaded, as before.
-async function ensurePilotPastMonthsCached(entry, monthsBack, pilotCounts) {
+// or it is older than PAST_MONTH_TTL_MS (unless it is still empty). A month
+// that ended within STATS_LAG_GUARD_MS never relies on stats. If stats fails,
+// every month that needed checking is downloaded, as before.
+async function ensurePilotPastMonthsCached(entry, monthsBack, pilotCounts, isCancelled = () => false) {
   const result = { fetched: 0, skipped: 0 };
   if (!entry?.characterId) return result;
 
@@ -1161,17 +1184,20 @@ async function ensurePilotPastMonthsCached(entry, monthsBack, pilotCounts) {
     const cached = entry.months[monthInfo.monthKey];
     const meta = getPilotMonthMeta(entry, monthInfo.monthKey);
     if (cached && (now - Math.max(meta.fetchedAt, meta.verifiedAt || 0)) <= CACHE_TTL_MS) continue;
-    if (cached && (now - meta.fetchedAt) > PAST_MONTH_TTL_MS) toFetch.push(monthInfo);
+    if (monthEndedRecently(monthInfo, now)) toFetch.push(monthInfo);
     else toCheck.push(monthInfo);
   }
   if (!toCheck.length && !toFetch.length) return result;
 
-  setStatus(`Pilot ${pilotCounts} • Checking zKill history for ${entry.name}...`);
   let statsCounts = null;
-  try {
-    statsCounts = await fetchCharacterMonthlyKillCounts(entry.characterId);
-  } catch (error) {
-    console.warn(`zKill stats lookup failed for ${entry.name}; fetching each month instead.`, error);
+  if (toCheck.length) {
+    if (isCancelled()) return result;
+    setStatus(`Pilot ${pilotCounts} • Checking zKill history for ${entry.name}...`);
+    try {
+      statsCounts = await fetchCharacterMonthlyKillCounts(entry.characterId);
+    } catch (error) {
+      console.warn(`zKill stats lookup failed for ${entry.name}; fetching each month instead.`, error);
+    }
   }
 
   for (const monthInfo of toCheck) {
@@ -1182,10 +1208,12 @@ async function ensurePilotPastMonthsCached(entry, monthsBack, pilotCounts) {
     const statsKills = statsCounts.get(monthInfo.monthKey) || 0;
     const cached = entry.months[monthInfo.monthKey];
     const meta = getPilotMonthMeta(entry, monthInfo.monthKey);
-    if (!cached && statsKills === 0) {
+    const cachedEmpty = Boolean(cached) && Number(cached.all?.kills || 0) === 0;
+    const expired = Boolean(cached) && (now - meta.fetchedAt) > PAST_MONTH_TTL_MS;
+    if (statsKills === 0 && (!cached || cachedEmpty)) {
       storePilotMonth(entry, monthInfo.monthKey, makeEmptyCounts(), 0);
       result.skipped += 1;
-    } else if (cached && meta.statsKills === statsKills) {
+    } else if (cached && !expired && meta.statsKills === statsKills) {
       meta.verifiedAt = now;
       result.skipped += 1;
     } else {
@@ -1195,6 +1223,7 @@ async function ensurePilotPastMonthsCached(entry, monthsBack, pilotCounts) {
   if (result.skipped) saveCacheToLocalStorage();
 
   for (let i = 0; i < toFetch.length; i++) {
+    if (isCancelled()) return result;
     const monthInfo = toFetch[i];
     const statsKills = statsCounts ? (statsCounts.get(monthInfo.monthKey) || 0) : null;
     setStatus(`Pilot ${pilotCounts} • Pulling zKill for ${entry.name} (${monthInfo.monthKey}, ${i + 1}/${toFetch.length} older month(s) needed)...`);

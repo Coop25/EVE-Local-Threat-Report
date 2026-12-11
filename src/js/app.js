@@ -143,10 +143,13 @@ async function collectResultsFromCurrentInputs(showProgress = true) {
   if (analysisToken !== currentAnalysisToken) return;
 
   // Phase 2: older months, using zKill stats to skip months with no kills.
-  const historyEntries = loadedEntries.filter(entry => historyPending.has(entry.characterId));
+  // The same pilot can be listed twice (names differing only in case share one
+  // cache entry), so load each entry's history once.
+  const historyEntries = [...new Set(loadedEntries.filter(entry => historyPending.has(entry.characterId)))];
+  const isCancelled = () => analysisToken !== currentAnalysisToken;
   await runWithConcurrency(historyEntries, ZKILL_PARALLEL_PILOTS, async (entry, index) => {
-    if (analysisToken !== currentAnalysisToken) return;
-    const { fetched, skipped } = await ensurePilotPastMonthsCached(entry, monthsBack, `${index + 1}/${historyEntries.length}`);
+    if (isCancelled()) return;
+    const { fetched, skipped } = await ensurePilotPastMonthsCached(entry, monthsBack, `${index + 1}/${historyEntries.length}`, isCancelled);
     if (analysisToken !== currentAnalysisToken) return;
     countFetched(entry, fetched);
     skippedMonthBuckets += skipped;

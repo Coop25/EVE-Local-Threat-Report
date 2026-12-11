@@ -158,6 +158,7 @@
       for (const name of names) {
         const entry = pilotSummaryCache.get(buildPilotCacheKey(name));
         if (!entry || !entry.characterId || seenCharacterIds.has(entry.characterId)) continue;
+        if (!isPilotEntryCurrent(entry)) continue;
         seenCharacterIds.add(entry.characterId);
         pilots.push(serializePilotEntry(entry));
       }
