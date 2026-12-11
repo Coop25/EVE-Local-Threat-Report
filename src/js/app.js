@@ -71,8 +71,11 @@ async function collectResultsFromCurrentInputs(showProgress = true) {
 
   const loadedEntries = [];
   const profileTasks = [];
-  let reusedFullyCached = 0;
+  // Pilots whose current month is shown but whose older months are still loading.
+  const historyPending = new Set();
+  const fetchedByCharacter = new Map();
   let fetchedNewMonthBuckets = 0;
+  let skippedMonthBuckets = 0;
 
   const rerenderProgressive = () => {
     if (analysisToken !== currentAnalysisToken) return;
@@ -80,6 +83,7 @@ async function collectResultsFromCurrentInputs(showProgress = true) {
     const finalizedRows = loadedEntries.map((entry) => {
       const row = summarizePilotFromCache(entry, monthsBack, thresholds, spaceFilter, filterOptions, groupContext);
       row.profilePending = !(entry.corpName || entry.allianceName || entry.corpId || entry.allianceId);
+      row.historyPending = historyPending.has(entry.characterId);
       row.inputOrder = names.findIndex(name => buildPilotCacheKey(name) === buildPilotCacheKey(entry.name));
       return row;
     });
@@ -91,25 +95,28 @@ async function collectResultsFromCurrentInputs(showProgress = true) {
     renderResults([...finalizedRows, ...loadingRows, ...unresolvedRows]);
   };
 
-  for (let index = 0; index < pilots.length; index++) {
-    const pilot = pilots[index];
+  const countFetched = (entry, fetched) => {
+    if (!entry.characterId) return;
+    fetchedByCharacter.set(entry.characterId, (fetchedByCharacter.get(entry.characterId) || 0) + fetched);
+    fetchedNewMonthBuckets += fetched;
+  };
+
+  // Phase 1: the current month for every pilot, so each row gets a first
+  // threat reading quickly. Older months follow in phase 2.
+  const pilotItems = pilots.map((pilot, index) => ({ pilot, index }));
+  await runWithConcurrency(pilotItems, ZKILL_PARALLEL_PILOTS, async ({ pilot, index }) => {
+    if (analysisToken !== currentAnalysisToken) return;
     const placeholder = progressiveRows[index];
     if (placeholder.characterId) {
       placeholder.loadingStage = 'zkill';
       rerenderProgressive();
     }
 
-    const cacheKey = buildPilotCacheKey(pilot.name);
-    const existing = pilotSummaryCache.get(cacheKey);
-    const beforeMonths = existing ? Object.keys(existing.months || {}).length : 0;
-
-    const entry = await ensurePilotMonthsCached(pilot, monthsBack, `${index + 1}/${pilots.length}`);
+    const { entry, fetched } = await ensurePilotCurrentMonthCached(pilot, `${index + 1}/${pilots.length}`);
     if (analysisToken !== currentAnalysisToken) return;
 
-    const afterMonths = Object.keys(entry.months || {}).length;
-    if (afterMonths > beforeMonths) fetchedNewMonthBuckets += (afterMonths - beforeMonths);
-    else reusedFullyCached += 1;
-
+    countFetched(entry, fetched);
+    if (entry.characterId && monthsBack > 0) historyPending.add(entry.characterId);
     loadedEntries.push(entry);
     rerenderProgressive();
 
@@ -132,11 +139,30 @@ async function collectResultsFromCurrentInputs(showProgress = true) {
       });
       if (entityTask) profileTasks.push(entityTask);
     }
-  }
+  });
+  if (analysisToken !== currentAnalysisToken) return;
 
+  // Phase 2: older months, using zKill stats to skip months with no kills.
+  // The same pilot can be listed twice (names differing only in case share one
+  // cache entry), so load each entry's history once.
+  const historyEntries = [...new Set(loadedEntries.filter(entry => historyPending.has(entry.characterId)))];
+  const isCancelled = () => analysisToken !== currentAnalysisToken;
+  await runWithConcurrency(historyEntries, ZKILL_PARALLEL_PILOTS, async (entry, index) => {
+    if (isCancelled()) return;
+    const { fetched, skipped } = await ensurePilotPastMonthsCached(entry, monthsBack, `${index + 1}/${historyEntries.length}`, isCancelled);
+    if (analysisToken !== currentAnalysisToken) return;
+    countFetched(entry, fetched);
+    skippedMonthBuckets += skipped;
+    historyPending.delete(entry.characterId);
+    rerenderProgressive();
+  });
+  if (analysisToken !== currentAnalysisToken) return;
+
+  const reusedFullyCached = loadedEntries.filter(entry => entry.characterId && !fetchedByCharacter.get(entry.characterId)).length;
   const unresolved = progressiveRows.filter(r => !r.characterId).length;
+  const scanSummary = `${loadedEntries.length} pilot(s) shown. ${reusedFullyCached} pilot cache hit(s). ${fetchedNewMonthBuckets} month bucket(s) fetched, ${skippedMonthBuckets} skipped or confirmed via zKill stats.${unresolved ? ` ${unresolved} name(s) could not be resolved.` : ''}`;
   if (showProgress) {
-    setStatus(`zKill scan done. ${loadedEntries.length} pilot(s) shown. ${reusedFullyCached} pilot cache hit(s). ${fetchedNewMonthBuckets} new month bucket(s) fetched.${unresolved ? ` ${unresolved} name(s) could not be resolved.` : ''} Filling in corp/alliance intel...`);
+    setStatus(`zKill scan done. ${scanSummary} Filling in corp/alliance intel...`);
   }
 
   await Promise.allSettled(profileTasks);
@@ -144,7 +170,7 @@ async function collectResultsFromCurrentInputs(showProgress = true) {
   rerenderProgressive();
 
   if (showProgress) {
-    setStatus(`Done. ${loadedEntries.length} pilot(s) shown. ${reusedFullyCached} pilot cache hit(s). ${fetchedNewMonthBuckets} new month bucket(s) fetched.${unresolved ? ` ${unresolved} name(s) could not be resolved.` : ''}`);
+    setStatus(`Done. ${scanSummary}`);
   }
 }
 
@@ -199,7 +225,7 @@ function rerenderFromCacheOnly() {
   const entries = [];
   for (const name of names) {
     const entry = pilotSummaryCache.get(buildPilotCacheKey(name));
-    if (!entry) continue;
+    if (!entry || !isPilotEntryCurrent(entry)) continue;
     entries.push(entry);
   }
 

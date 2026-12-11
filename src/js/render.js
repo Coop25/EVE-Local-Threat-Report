@@ -130,6 +130,7 @@ function renderResults(rows) {
     } else {
       // intelBits.push(`<span class="mini-pill ${escapeHtml(row.activityTone || 'neutral')}">${escapeHtml(row.activityLabel || 'No kills in window')}</span>`);
       if (row.profilePending) intelBits.push('<span class="mini-pill pending">Fetching corp/alliance…</span>');
+      if (row.historyPending) intelBits.push('<span class="mini-pill pending">Checking older months…</span>');
     }
 
     if (row.corpName) {
